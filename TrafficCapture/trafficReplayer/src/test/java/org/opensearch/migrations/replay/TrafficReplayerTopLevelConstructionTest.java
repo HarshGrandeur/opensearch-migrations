@@ -1753,6 +1753,71 @@ class TrafficReplayerTopLevelConstructionTest {
         }
     }
 
+    @Test
+    void deployedRequestPreparerReportsTransformFailureInsteadOfFailingPreparation() throws Exception {
+        // Regression test for https://github.com/opensearch-project/opensearch-migrations/issues/3620
+        var generation = new PartitionGenerationId(TOPIC_PARTITION, 14);
+        var requestId = new ReplayRequestId(
+            new ConnectionProcessingId(
+                generation,
+                new CapturedConnectionId("writer", "connection"),
+                1
+            ),
+            7
+        );
+        var sourceRequest = request(
+            "GET /index HTTP/1.1\r\n"
+                + "Host: source.example\r\n"
+                + "Content-Length: 0\r\n\r\n"
+        );
+        var transformerCalls = new AtomicInteger();
+        var preparer = TrafficReplayerTopLevel.deployedRequestPreparer(
+            () -> input -> {
+                transformerCalls.incrementAndGet();
+                throw new IllegalStateException("injected transform failure");
+            },
+            null,
+            Duration.ZERO,
+            new ResourceOwnershipMetrics(OpenTelemetry.noop().getMeter("test"))
+        );
+        var root = new RootReplayerContext(OpenTelemetry.noop());
+        var record = root.createKafkaRecordContext(new KafkaRecordId(generation, 6), 0);
+        var traffic = record.createTrafficStreamContext(6);
+        var requestContext = traffic.createRequestContext(requestId, Instant.EPOCH);
+        requestContext.onRequestReconstituted();
+        var transformationContext = requestContext.createTransformationContext();
+        NettyPacketToHttpConsumer.PreparedRequest prepared = null;
+        try {
+            var result = preparer.begin(
+                requestId,
+                sourceRequest,
+                transformationContext
+            ).completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(transformerCalls.get() > 0, "the transformer should have been invoked");
+            var ready = Assertions.assertInstanceOf(
+                RequestPreparationReady.class,
+                result
+            );
+            Assertions.assertTrue(
+                ready.transformationStatus().isError(),
+                "a throwing transform should be reported as a transform failure"
+            );
+            prepared = Assertions.assertInstanceOf(
+                NettyPacketToHttpConsumer.PreparedRequest.class,
+                ready.value(),
+                "the request should still be sent untransformed, as in 3.3.x"
+            );
+        } finally {
+            if (prepared != null) {
+                prepared.close();
+            }
+            transformationContext.close();
+            requestContext.close();
+            traffic.close();
+            record.complete(IReplayContexts.RecordDisposition.COMMIT_INELIGIBLE);
+        }
+    }
+
     @ParameterizedTest(name = "source response tail: {0}")
     @ValueSource(strings = {
         "unexpected trailing response bytes",

@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -1002,7 +1003,22 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
             try {
                 sourceRequest.stream().forEach(packet -> {
                     var input = Unpooled.wrappedBuffer(packet);
-                    consumer.consumeBytes(input).future.join();
+                    try {
+                        consumer.consumeBytes(input).future.join();
+                    } catch (CompletionException packetFailure) {
+                        // A transform error surfaces here because EmbeddedChannel.writeInbound
+                        // rethrows handler exceptions. The consumer records it and
+                        // finalizeRequest() reports it as a per-request transform failure
+                        // (or a skip for filtered requests), so it must not fail preparation.
+                        // Errors are not recorded by the consumer, so they still propagate.
+                        if (!(packetFailure.getCause() instanceof Exception)) {
+                            throw packetFailure;
+                        }
+                        log.atDebug().setCause(packetFailure)
+                            .setMessage("Request {} packet consumption failed; deferring to finalizeRequest")
+                            .addArgument(requestId)
+                            .log();
+                    }
                 });
                 consumer.finalizeRequest().future.whenComplete((transformed, failure) -> {
                     Throwable terminalFailure = TrackedFuture.unwindPossibleCompletionException(failure);
